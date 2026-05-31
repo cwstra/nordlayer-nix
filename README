@@ -1,0 +1,261 @@
+# NordLayer on NixOS
+
+NordLayer is NordSecurity's business VPN. It ships only as a proprietary `.deb`, and its
+daemon assumes it's running on Debian. NixOS isn't Debian, so this module bridges the gap.
+There isn't a *lot* to it, but Nord's software makes a pile of reasonable-on-Debian
+assumptions about your operating system — paths hardcoded on the basis that files sit exactly
+where they'd land on disk — and most of the mishandling shows up in DNS and resolv.conf.
+
+I figured it's the same daemon as consumer NordVPN (the open-source libtelio core), which has
+been packaged and discussed widely, so the approach here mirrors how the community packages
+nordvpn. The fixes work as of June 2026.
+
+Sources:
+- libtelio, the shared open-source core: https://github.com/NordSecurity/libtelio
+- the nordvpn flake we mirror (gist): https://gist.github.com/myypo/31c52196f7987ef62f54092cb07aefd7
+- nixpkgs#101864, request to package NordVPN: https://github.com/NixOS/nixpkgs/issues/101864
+- other community nordvpn flakes: https://github.com/connerohnesorge/nordvpn-flake and
+  https://github.com/morettimarco/nordvpn-nixos (the latter documents the same DNS breakage)
+- Hacker News, NordVPN open-sources its Linux client and libraries: https://news.ycombinator.com/item?id=35189371
+
+## Use it
+
+Add the flake as an input and import its module:
+
+```nix
+# flake.nix
+inputs.nordlayer-nix.url = "git+https://git.sr.ht/~caldempsey/nordlayer-nix";
+
+# in your NixOS configuration
+imports = [ inputs.nordlayer-nix.nixosModules.nordlayer ];
+services.nordlayer.enable = true;                       # per host
+users.users.<you>.extraGroups = [ "nordlayer" ];        # so the CLI works without sudo
+```
+
+Then, after a rebuild and a fresh login shell:
+
+```sh
+nordlayer login          # opens a browser for SSO
+nordlayer connect uk     # or a gateway name
+nordlayer status
+```
+
+## Implementation
+
+None of this is special to NordLayer; it's the normal way Nix runs a binary built for another
+distro. NixOS doesn't use the usual filesystem layout: there's no /usr/lib, no /lib64, and
+programs live under /nix/store. A .deb
+built for Debian can't find its loader, its libraries, or the paths it hardcodes. Nix has the
+standard answers for that. We patch the binary so it finds its libraries in the store, and where
+the program insists on a Debian-style filesystem we run it inside an FHS chroot — a sandbox that
+hands it a normal /usr and /sbin. The real /etc, /var and /run are mounted into the sandbox, so
+the daemon's DNS and database writes land on the live system. On top of that we add a handful of
+small patches for the things NordLayer does that the standard recipe doesn't cover. The rest of
+this document is those patches.
+
+The picture is a program that only knows how to live in a normal Linux house. NixOS is laid out
+differently, so we give it a small standard house to run in, with a few doors back into the real
+one:
+
+```
+  host                              chroot, the daemon's world
+  /nix/store/...-nordlayerd-fhs  →  /                    the sandbox root
+  iproute2, iptables, openvpn,   →  /usr/bin /usr/sbin /usr/libexec   tools and helpers
+    wireguard-tools, the .deb
+  real /etc  ────────────────────→  /etc                 DNS writes hit the real resolv.conf
+  real /var  ────────────────────→  /var/lib/nordlayer   the daemon's database
+  real /run  ────────────────────→  /run/nordlayer       the control socket the CLI dials
+```
+
+The CLI is not in the chroot. It runs on the host, capability-wrapped, and talks to the daemon
+over the /run/nordlayer socket that both sides share.
+
+Sources:
+- nixpkgs FHS environments: https://nixos.org/manual/nixpkgs/stable/#sec-fhs-environments
+- buildFHSEnv (chroot) source: https://github.com/NixOS/nixpkgs/tree/master/pkgs/build-support/build-fhsenv-chroot
+
+## Problems
+
+### 1. The daemon hardcodes Debian paths
+
+It forks helpers from /usr/libexec/nordlayer and runs /sbin/ip — absolute paths that are there
+on Debian but not on NixOS, where every program lives under /nix/store. It reaches for tools at
+fixed addresses and finds them empty. The chroot fixes this: inside the sandbox those tools sit
+at the paths it expects.
+
+Sources:
+- nixpkgs FHS environments: https://nixos.org/manual/nixpkgs/stable/#sec-fhs-environments
+- nixpkgs#101864, packaging NordVPN: https://github.com/NixOS/nixpkgs/issues/101864
+
+### 2. Setting DNS is what actually breaks "connect"
+
+On connect the daemon forks its own resolvconf helper to write your DNS into /etc/resolv.conf.
+If it can't find that helper it treats DNS as fatal, tears the half-built tunnel down, and
+retries — forever. That loop is the "stuck on connecting" you see; the screen says connecting
+but it never will. The chroot supplies the helper at its hardcoded path and mounts the real
+/etc, so the edit lands on the real resolv.conf. One wrinkle: the FHS sandbox doesn't carry
+/libexec across by default, so we recreate /usr/libexec/nordlayer ourselves.
+
+We caught this in the journal. On a connect the tunnel comes up — the Wg and Telio tasks start
+— and then the daemon logs fork/exec /usr/libexec/nordlayer/nordlayer-resolvconf: no such file
+or directory, tears it all down, and tries again. The helper had been in the package the whole
+time; it just wasn't in the sandbox. Listing the chroot's /usr showed bin, sbin, lib and share,
+but no libexec at all.
+
+Sources:
+- buildFHSEnv (chroot) source: https://github.com/NixOS/nixpkgs/tree/master/pkgs/build-support/build-fhsenv-chroot
+- nordvpn-linux, the shared daemon: https://github.com/NordSecurity/nordvpn-linux
+
+### 3. The CLI won't run without a capability
+
+The nordlayer command checks its own capabilities at startup and exits with code 77 unless it
+holds CAP_IPC_LOCK, which it uses to lock key material into RAM. A store binary can't carry that
+capability on its own, so NixOS's security.wrappers grants it exactly cap_ipc_lock and nothing
+else.
+
+It exits 77 and says nothing, so strace did the talking: the last thing it does is read
+/proc/self/status and call exit_group(77), and 77 is EX_NOPERM. It was reading its own
+capabilities and bailing because cap_ipc_lock wasn't among them.
+
+Sources:
+- capabilities(7), CAP_IPC_LOCK: https://man7.org/linux/man-pages/man7/capabilities.7.html
+- NixOS security.wrappers: https://search.nixos.org/options?query=security.wrappers
+
+### 4. The socket only answers root
+
+The daemon opens its control socket as 0600 root. On Debian, systemd hands it a ready-made
+socket with group permissions, but that handoff depends on the daemon's process id matching what
+systemd expects — and the chroot's clone() changes the id, so the handoff quietly fails and the
+socket stays root-only. Right after the daemon starts, the service reopens the socket to the
+nordlayer group, so your user reaches it without sudo.
+
+ls -l on the socket gave it away: srw------- root, mode 0600. With sudo the CLI worked; without
+it, permission denied. The chroot wrapper clone()s before it execs the daemon, so by the time
+the daemon runs its pid no longer matches the LISTEN_PID systemd set, sd_listen_fds hands back
+nothing, and the daemon quietly falls back to opening its own 0600 socket.
+
+Sources:
+- sd_listen_fds(3), the LISTEN_PID check: https://www.freedesktop.org/software/systemd/man/latest/sd_listen_fds.html
+- systemd.socket(5): https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html
+
+### 5. Restarts leave zombies
+
+The real daemon runs inside the chroot, but systemd only tracks the chroot wrapper as the main
+process, so a restart kills the wrapper and leaves the daemon behind. The service reaps any
+leftover before it starts and lets systemd take down the whole group on stop.
+
+It showed up as two nordlayerd pids in the journal after a single restart, the old one still
+logging away. systemd was only watching the wrapper, so it killed that and left the real daemon
+orphaned.
+
+Sources:
+- systemd.kill(5), KillMode: https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html
+
+### 6. The firewall drops the tunnel's replies
+
+Strict reverse-path filtering discards packets that arrive on the tunnel interface because they
+didn't come in the way the kernel expected, so the tunnel connects and immediately dies. Turning
+off checkReversePath settles it — the usual setting for any WireGuard-based VPN on NixOS.
+
+Sources:
+- Linux kernel ip-sysctl, rp_filter: https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html
+- NixOS checkReversePath: https://search.nixos.org/options?query=checkReversePath
+
+### 7. Browser login has nowhere to return the token
+
+nordlayer login opens a browser for SSO, and when you finish the browser hands the token back
+through a nordlayer:// link. With nothing registered for that link type the browser just says
+"no apps available" — there's no mailbox for the code. We install NordLayer's deeplink handler,
+point it at the wrapped CLI, and make it the default for the scheme.
+
+Sources:
+- Desktop Entry Specification, x-scheme-handler: https://specifications.freedesktop.org/desktop-entry-spec/latest/
+- Arch Wiki, XDG MIME Applications: https://wiki.archlinux.org/title/XDG_MIME_Applications
+
+### 8. Disconnecting wipes your DNS
+
+On connect the daemon snapshots resolv.conf and writes its own DNS over it; on disconnect it
+restores the snapshot. It takes that snapshot once and reuses it, and here the snapshot is empty
+— so every disconnect leaves resolv.conf with no nameservers. Routing tears down cleanly, but
+nothing resolves, which reads as no internet until you reconnect or reboot. The approach is
+fragile on any NixOS box: NetworkManager rewrites resolv.conf on its own, so a cached copy can't
+be trusted and one bad capture poisons it for good. Rather than trust the restore, we watch
+resolv.conf and refill it from NetworkManager the moment it's left empty.
+
+We pinned this with a snapshot either side of a disconnect: connected, resolv.conf held the
+VPN's nameservers; a moment after disconnect it was completely empty, while the routing table
+stayed clean. The giveaway was /etc/resolv.conf.bak sitting at 0 bytes — taken once, never
+refreshed — so every restore copied an empty file back over your DNS.
+
+Sources:
+- systemd.path(5): https://www.freedesktop.org/software/systemd/man/latest/systemd.path.html
+- resolv.conf(5): https://man7.org/linux/man-pages/man5/resolv.conf.5.html
+
+## Caveats
+
+Pinned version. The build pins .deb 3.5.0 by hash. Updating means bumping the URL and hash
+together, as noted in the header of nordlayer.nix.
+
+Runs as root. The daemon runs as root inside the chroot. That's how these clients run on Debian
+too, but it isn't minimal-privilege.
+
+Userspace WireGuard. If the kernel wireguard module isn't loaded, libtelio falls back to a
+userspace implementation (boring-tun). It works; it's just a little slower.
+
+Kill switch. NordLayer's kill switch blocks all non-tunnel traffic whenever the VPN isn't
+carrying your traffic, including after a manual disconnect. It's a runtime daemon setting with no
+config file, so the killSwitch option enforces a chosen state on every start. Default on
+(secure); set it false to let disconnect restore normal traffic without a reboot.
+
+## Security
+
+Nothing here opens a backdoor or hands a normal user a path to root. The points below are just
+worth knowing if you care about what runs with which privileges, and they mostly come down to
+NordLayer being closed-source.
+
+The capability wrapper is harmless. The one security.wrappers entry gives the nordlayer CLI a
+single capability, CAP_IPC_LOCK, owned root:nordlayer at mode 0550, and it isn't setuid.
+CAP_IPC_LOCK only lets a process lock memory in RAM, nothing more. The worst someone in the
+nordlayer group could do with it is lock up a chunk of memory.
+
+The daemon runs as root. That's the main thing to be comfortable with. nordlayerd is
+closed-source and runs as root because a VPN needs the tun device, routing, firewall and DNS. If
+it's ever compromised it has root, the same as on the official Debian package. The chroot only
+exists so the daemon can find its files; it doesn't sandbox it.
+
+Group members can drive the VPN. Anyone in the nordlayer group can reach the daemon socket and
+turn the VPN on or off or change its settings. They can't run code as root, so just keep the
+group to people you trust.
+
+The DNS guard runs as root but takes no input from anyone. It only wakes when resolv.conf is left
+empty and refills it from NetworkManager, so there's nothing to feed it.
+
+## License
+
+The packaging in this repository (the Nix module and this document) is MIT-licensed. NordLayer
+itself is proprietary software distributed by NordSecurity under its own terms; nothing here
+relicenses it.
+
+```
+MIT License
+
+Copyright (c) 2026 Callum Dempsey Leach
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
