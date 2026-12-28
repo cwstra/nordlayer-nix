@@ -27,7 +27,7 @@ let
     src = pkgs.fetchurl {
       # `latest` is a moving target; the pinned hash is what keeps the build reproducible.
       url = "https://downloads.nordlayer.com/linux/latest/debian/latest/nordlayer_latest_amd64.deb";
-      hash = "sha256-de0NTrtBVNo+rHqB1AUdfDHVoA+2r9RnbncHPlNLo+U=";
+      hash = "sha256-Z9Cwfi+/+jo4E62/VlkGMoW09dZCdExEma3KGWNSoGI=";
     };
 
     nativeBuildInputs = [ pkgs.dpkg pkgs.autoPatchelfHook ];
