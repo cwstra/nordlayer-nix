@@ -58,7 +58,7 @@ let
   # The daemon, wrapped in an FHS chroot. targetPkgs are the tools it shells out to, mounted
   # under the chroot's /usr; /etc, /var, /run are the host's, so its DNS helper writes the
   # real /etc/resolv.conf. runScript resolves to /usr/sbin/nordlayerd on the chroot PATH.
-  nordlayerd = pkgs.buildFHSEnvChroot {
+  nordlayerd = pkgs.buildFHSEnv {
     name = "nordlayerd";
     runScript = "nordlayerd";
     targetPkgs = pkgs: [
