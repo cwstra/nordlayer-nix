@@ -74,6 +74,7 @@ let
       pkgs.libidn2
       pkgs.zlib
       pkgs.libcap_ng
+      pkgs.fd
     ];
     # buildFHSEnv links bin/sbin/lib/share into /usr but NOT /libexec, and the daemon forks
     # its DNS + OpenVPN helpers from /usr/libexec/nordlayer/. Recreate that dir by hand.
